@@ -8,7 +8,9 @@ dependencies:
   # top-level components/ directory. Do not add a local `path:` dependency
   # here: Windows and nested component-manifest resolution can interpret it
   # relative to the wrong directory.
-  espressif/esp_lvgl_port: ^2.7.0
+  espressif/esp_lvgl_port: "2.7.2"
+  # Newer port 2.9 requires a DPI callback absent in verified ESP-IDF v5.5.4.
+  lvgl/lvgl: "9.3.0"
   # USB Host CDC-ACM driver + VCP service + VCP drivers for common USB-serial chips
   espressif/usb_host_cdc_acm: "^2.3"
   espressif/usb_host_vcp: "*"

@@ -5,12 +5,14 @@
  */
 
 #include "usb_serial.h"
+#include "serial_transport.h"
 #include "terminal.h"   // for TERM_ROWS, TERM_COLS (window size notification)
 
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
 #include <inttypes.h>
+#include <atomic>
 #include <esp_log.h>
 #include <esp_system.h>
 #include <esp_heap_caps.h>
@@ -45,7 +47,8 @@ static const char *TAG = "usb_serial";
 // USB State
 // ==============================================================
 static CdcAcmDevice *s_vcp_dev       = nullptr;
-static volatile bool s_usb_connected = false;
+static std::atomic<bool> s_usb_connected{false};
+static SemaphoreHandle_t s_dev_mutex = nullptr;
 static uint32_t      s_baud_rate     = 115200;
 
 // USB host infrastructure is retained after a USB → Port A switch, but
@@ -97,6 +100,8 @@ uint32_t usb_get_baud_rate(void) { return s_baud_rate; }
 void usb_set_baud_rate(uint32_t baud)
 {
     s_baud_rate = baud;
+    if (!s_dev_mutex) return;
+    xSemaphoreTake(s_dev_mutex, portMAX_DELAY);
     if (s_usb_connected && s_vcp_dev) {
         cdc_acm_line_coding_t lc = {
             .dwDTERate   = baud,
@@ -106,12 +111,17 @@ void usb_set_baud_rate(uint32_t baud)
         };
         s_vcp_dev->line_coding_set(&lc);
     }
+    xSemaphoreGive(s_dev_mutex);
 }
 
 esp_err_t usb_tx(const uint8_t *data, size_t len)
 {
-    if (!s_usb_connected || s_vcp_dev == nullptr) return ESP_ERR_INVALID_STATE;
-    return s_vcp_dev->tx_blocking((uint8_t *)data, len, 1000);
+    if (!s_dev_mutex || xSemaphoreTake(s_dev_mutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+    const esp_err_t result = (!s_usb_connected || !s_vcp_dev)
+        ? ESP_ERR_INVALID_STATE : s_vcp_dev->tx_blocking((uint8_t *)data, len, 1000);
+    xSemaphoreGive(s_dev_mutex);
+    return result;
 }
 
 RingbufHandle_t usb_get_rx_ringbuf(void)        { return s_usb_rx_ringbuf; }
@@ -125,6 +135,13 @@ size_t usb_take_rx_overflow_bytes(void)
     s_usb_rx_overflow_pending = 0;
     portEXIT_CRITICAL(&s_usb_rx_overflow_mux);
     return dropped;
+}
+
+void usb_record_rx_overflow(size_t bytes)
+{
+    portENTER_CRITICAL(&s_usb_rx_overflow_mux);
+    s_usb_rx_overflow_pending += bytes;
+    portEXIT_CRITICAL(&s_usb_rx_overflow_mux);
 }
 
 // ==============================================================
@@ -171,6 +188,7 @@ static bool usb_rx_cb(const uint8_t *data, size_t data_len, void *arg)
     // Timeout=0: never block in the USB host callback.
     BaseType_t sent = xRingbufferSend(s_usb_rx_ringbuf, data, data_len, 0);
     if (sent != pdTRUE) {
+        serial_transport_notify_rx_error();
         // Logging every rejected USB packet makes the receiver even slower and
         // hides the useful diagnosis. Report a cumulative count at most once
         // per second; the larger PSRAM buffer should make this exceptional.
@@ -198,13 +216,15 @@ static void usb_event_cb(const cdc_acm_host_dev_event_data_t *event, void *user_
     case CDC_ACM_HOST_DEVICE_DISCONNECTED:
         ESP_LOGI(TAG, "CDC device disconnected");
         s_usb_connected = false;
+        serial_transport_notify_connection_change();
         if (s_usb_event_group) {
             xEventGroupSetBits(s_usb_event_group, USB_DEV_DISCONNECTED_BIT);
         }
         break;
     case CDC_ACM_HOST_ERROR:
-        // Ignore: fired spuriously from residual async transfer callbacks.
-        ESP_LOGD(TAG, "CDC error %d (ignored)", event->data.error);
+        // An error during transfer must not be silently reported as success.
+        serial_transport_notify_rx_error();
+        ESP_LOGD(TAG, "CDC error %d", event->data.error);
         break;
     case CDC_ACM_HOST_SERIAL_STATE:
         ESP_LOGD(TAG, "CDC serial state: 0x%02X", event->data.serial_state.val);
@@ -460,23 +480,19 @@ static void vcp_task(void *arg)
             }
         }
 
-        s_vcp_dev       = dev;
+        xSemaphoreTake(s_dev_mutex, portMAX_DELAY);
+        s_vcp_dev = dev;
         s_usb_connected = true;
+        serial_transport_notify_connection_change();
+        xSemaphoreGive(s_dev_mutex);
         screen_log("[USB] Connected! Baud:%" PRIu32 " %s\r\n",
                    s_baud_rate, is_vcp ? "(VCP)" : "(CDC)");
         ESP_LOGI(TAG, "USB connected, baud=%" PRIu32 " %s",
                  s_baud_rate, is_vcp ? "(VCP)" : "(CDC)");
 
-        // Notify the remote device of our terminal window size via xterm sequence:
-        // ESC[8;<rows>;<cols>t  (set text area size in chars)
-        {
-            char winsz_seq[32];
-            int winsz_len = snprintf(winsz_seq, sizeof(winsz_seq),
-                                     "\033[8;%d;%dt", TERM_ROWS, TERM_COLS);
-            if (winsz_len > 0) {
-                dev->tx_blocking((uint8_t *)winsz_seq, (size_t)winsz_len, 1000);
-            }
-        }
+        // The common TX gate also covers initial connection notifications.
+        // Never inject this terminal sequence into a running file transfer.
+        serial_transport_send_window_size();
 
         // Wake on disconnect or on a USB → Port A transport switch.
         while (s_usb_enabled) {
@@ -487,8 +503,12 @@ static void vcp_task(void *arg)
             if (bits & USB_DEV_DISCONNECTED_BIT) break;
         }
 
-        s_vcp_dev       = nullptr;
+        // Wait for in-flight TX/line-coding operations before destroying dev.
+        xSemaphoreTake(s_dev_mutex, portMAX_DELAY);
+        s_vcp_dev = nullptr;
         s_usb_connected = false;
+        serial_transport_notify_connection_change();
+        xSemaphoreGive(s_dev_mutex);
         delete dev;
         if (s_usb_enabled) {
             screen_log("[USB] Disconnected.\r\n");
@@ -506,6 +526,8 @@ static void vcp_task(void *arg)
 
 void usb_init(void)
 {
+    s_dev_mutex = xSemaphoreCreateMutex();
+    if (!s_dev_mutex) { ESP_LOGE(TAG, "USB device mutex allocation failed"); esp_restart(); }
     s_key_queue        = xQueueCreate(32, sizeof(key_event_msg_t));
     s_usb_rx_ringbuf = xRingbufferCreateWithCaps(USB_RX_RINGBUF_SIZE_PSRAM,
                                                   RINGBUF_TYPE_BYTEBUF,

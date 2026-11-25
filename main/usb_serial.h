@@ -138,3 +138,6 @@ bool usb_wait_ready(uint32_t timeout_ms);
  * @brief Keyboard event callback (pass to s_keyboard.enableStringMode).
  */
 void keyboard_event_cb(m5_tab5_key_event_t event, void *arg);
+
+/** UART sources also report shared-ring damage for terminal DCS recovery. */
+void usb_record_rx_overflow(size_t bytes);

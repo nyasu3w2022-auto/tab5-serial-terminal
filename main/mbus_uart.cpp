@@ -5,6 +5,7 @@
  */
 
 #include "mbus_uart.h"
+#include "serial_transport.h"
 #include "usb_serial.h"  // screen_log()
 
 #include <inttypes.h>
@@ -28,6 +29,7 @@ static volatile bool   s_running = false;
 static bool            s_ready = false;
 static uint32_t        s_baud_rate = 115200;
 static TaskHandle_t    s_rx_task_handle = NULL;
+static QueueHandle_t s_uart_events = NULL;
 static RingbufHandle_t s_shared_rx_ringbuf = NULL;
 
 static void mbus_uart_rx_task(void *arg)
@@ -37,6 +39,16 @@ static void mbus_uart_rx_task(void *arg)
 
     ESP_LOGI(TAG, "M-Bus RX task started");
     while (s_running) {
+        uart_event_t event;
+        while (s_uart_events && xQueueReceive(s_uart_events, &event, 0) == pdTRUE) {
+            if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL ||
+                event.type == UART_FRAME_ERR || event.type == UART_PARITY_ERR) {
+                serial_transport_notify_rx_error();
+                usb_record_rx_overflow(1);
+                uart_flush_input(MBUS_UART_NUM);
+                ESP_LOGW(TAG, "UART RX error event %d", (int)event.type);
+            }
+        }
         // The bounded timeout makes shutdown deterministic without deleting a
         // task that is blocked indefinitely in the UART driver.
         int read_len = uart_read_bytes(MBUS_UART_NUM, buf, sizeof(buf),
@@ -47,6 +59,8 @@ static void mbus_uart_rx_task(void *arg)
         BaseType_t sent = xRingbufferSend(s_shared_rx_ringbuf, buf,
                                           (size_t)read_len, 0);
         if (sent != pdTRUE) {
+            serial_transport_notify_rx_error();
+            usb_record_rx_overflow((size_t)read_len);
             ESP_LOGW(TAG, "Shared RX ring buffer full, dropped %d M-Bus bytes", read_len);
         }
     }
@@ -80,7 +94,7 @@ esp_err_t mbus_uart_start(uint32_t baud, RingbufHandle_t shared_rx_ringbuf)
     // then route the UART signals to the selected GPIO pins.
     esp_err_t err = uart_driver_install(MBUS_UART_NUM,
                                         MBUS_UART_RX_BUF_SIZE, MBUS_UART_TX_BUF_SIZE,
-                                        0, NULL, 0);
+                                        20, &s_uart_events, 0);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "uart_driver_install failed: %s", esp_err_to_name(err));
         return err;
@@ -147,6 +161,7 @@ void mbus_uart_stop(void)
     }
 
     s_shared_rx_ringbuf = NULL;
+    s_uart_events = NULL;
     s_ready = false;
     screen_log("[MBUS] UART stopped.\r\n");
     ESP_LOGI(TAG, "M-Bus UART stopped");
@@ -180,7 +195,10 @@ esp_err_t mbus_uart_tx(const uint8_t *data, size_t len)
         return ESP_FAIL;
     }
 
-    return uart_wait_tx_done(MBUS_UART_NUM, pdMS_TO_TICKS(1000));
+    const uint32_t baud = s_baud_rate ? s_baud_rate : 1200;
+    const uint64_t wire_ms = ((uint64_t)len * 10000ULL + baud - 1) / baud;
+    const uint32_t deadline_ms = (uint32_t)(wire_ms + 250ULL);
+    return uart_wait_tx_done(MBUS_UART_NUM, pdMS_TO_TICKS(deadline_ms));
 }
 
 bool mbus_uart_is_ready(void)
