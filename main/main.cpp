@@ -50,6 +50,8 @@
 #include "file_transfer.h"
 #include "file_transfer_ui.h"
 
+#include "boot_diagnostics.h"
+
 static const char *TAG = "main";
 
 // The shared RX ring already separates the transport callbacks from terminal
@@ -758,8 +760,10 @@ static void terminal_rx_emit(const uint8_t *data, size_t length)
 extern "C" void app_main(void)
 {
     ESP_LOGI(TAG, "=== TAB5 Serial Terminal ===");
+    boot_diagnostics_start();
 
     // ---- NVS init (required for settings persistence) ----
+    boot_diagnostics_stage("nvs.init");
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES ||
         nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -772,6 +776,7 @@ extern "C" void app_main(void)
     }
 
     // ---- Load settings from NVS ----
+    boot_diagnostics_stage("settings.load");
     settings_load(&s_settings);
     apply_ime_punctuation_style(s_settings.punctuation_style);
     settings_ui_set_saved_cb(on_settings_saved);
@@ -788,31 +793,40 @@ extern "C" void app_main(void)
     }
 
     // ---- Board init ----
+    boot_diagnostics_stage("board.begin");
     m5::tab5::m5tab5_component_config_t board_cfg = {};
     esp_err_t ret = s_tab5_board.begin(board_cfg);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Board init failed: %s", esp_err_to_name(ret));
+        boot_diagnostics_finish(ret);
         return;
     }
+    boot_diagnostics_stage("board.usb5v");
     s_tab5_board.usb5v_enable(true);
     ESP_LOGI(TAG, "USB-A 5V power enabled");
 
     // ---- LCD/LVGL init ----
+    boot_diagnostics_stage("lcd.lvgl.init");
     ret = app_lcd_lvgl_init(s_tab5_board);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "LCD/LVGL init failed: %s", esp_err_to_name(ret));
+        boot_diagnostics_finish(ret);
         return;
     }
+    boot_diagnostics_stage("terminal.buffers");
     if (!term_scrollback_init()) {
         ESP_LOGW(TAG, "Touch scrollback unavailable; terminal remains live-only");
     }
     if (!sixel_graphics_init()) {
         ESP_LOGW(TAG, "Sixel graphics unavailable; text terminal remains fully usable");
     }
+    boot_diagnostics_stage("ui.create");
     ui_create();
+    boot_diagnostics_stage("bell.init");
     if (!bell_notification_init(s_tab5_board)) {
         ESP_LOGW(TAG, "Bell sound worker unavailable; visual Bell remains usable");
     }
+    boot_diagnostics_stage("terminal.clear");
     term_clear_all();
 
     // Initial welcome message (through VT100 parser)
@@ -822,37 +836,48 @@ extern "C" void app_main(void)
         "\033[32m============================\033[0m\r\n"
         "Initializing serial interface...\r\n";
     for (const char *p = welcome; *p; p++) vt100_process_byte((uint8_t)*p);
+    boot_diagnostics_stage("welcome.refresh");
     term_refresh_display();
 
     // ---- Shared serial infrastructure (queues, RX ring buffer, logs) ----
+    boot_diagnostics_stage("serial.shared.init");
     usb_init();
+    boot_diagnostics_stage("sd.session.init");
     if (!sd_dictionary_init()) {
         ESP_LOGW(TAG, "Shared SD session unavailable; SD dictionary and serial logging will fail safely");
     }
+    boot_diagnostics_stage("sd.log.init");
     if (!sd_serial_log_init()) {
         ESP_LOGW(TAG, "SD serial logging worker unavailable; terminal operation continues");
     }
+    boot_diagnostics_stage("ime.storage.init");
     init_ime_dictionary_storage();
     apply_ime_learning_save_mode(s_settings.learning_save_mode);
+    boot_diagnostics_stage("serial.transport.init");
     serial_transport_init();
+    boot_diagnostics_stage("file_transfer.init");
     if (!file_transfer_init()) ESP_LOGW(TAG, "File transfer unavailable: worker/PSRAM allocation failed");
     // DSR/DA terminal responses use whichever transport is currently active.
     vt100_set_tx_cb(vt100_transport_tx_cb);
 
     // ---- Apply serial interface, baud rate and log-level settings ----
+    boot_diagnostics_stage("settings.apply");
     settings_apply(&s_settings);
+    boot_diagnostics_stage("ime.status.refresh");
     set_japanese_input_active(s_settings.input_mode == INPUT_MODE_JAPANESE);
 
     // USB needs host/CDC driver initialization before it can enumerate a device.
     // Port A UART is ready immediately after its driver is configured.
-    if (!serial_transport_wait_ready(10000)) {
+    boot_diagnostics_stage("serial.transport.wait_ready");
+    const bool transport_ready = serial_transport_wait_ready(10000);
+    if (!transport_ready) {
         ESP_LOGW(TAG, "%s transport did not become ready within timeout",
                  serial_transport_get_name());
         const char *warn = "[Serial] Transport initialization timed out.\r\n";
         for (const char *p = warn; *p; p++) vt100_process_byte((uint8_t)*p);
     }
-    ESP_LOGI(TAG, "%s transport initialized, starting main loop",
-             serial_transport_get_name());
+    ESP_LOGI(TAG, "%s transport wait completed: ready=%d; continuing startup",
+             serial_transport_get_name(), transport_ready);
 
     const char *ready_msg = NULL;
     switch (serial_transport_get_interface()) {
@@ -868,9 +893,11 @@ extern "C" void app_main(void)
         break;
     }
     for (const char *p = ready_msg; *p; p++) vt100_process_byte((uint8_t)*p);
+    boot_diagnostics_stage("serial.ready.refresh");
     term_refresh_display();
 
     // ---- Keyboard init ----
+    boot_diagnostics_stage("keyboard.init");
     m5_tab5_kb_err_t kb_err = s_keyboard.begin(
         I2C_NUM_1,
         M5_TAB5_KB_DEFAULT_ADDR,
@@ -892,7 +919,9 @@ extern "C" void app_main(void)
         term_refresh_display();
     }
 
+    boot_diagnostics_stage("status.ready.refresh");
     update_status_bar();
+    boot_diagnostics_finish(ESP_OK);
     ESP_LOGI(TAG, "Entering main loop");
 
     // ---- Main loop ----

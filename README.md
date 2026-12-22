@@ -31,6 +31,8 @@ M5Stack TAB5 (ESP32-P4) 向けの VT100 互換スタンドアロンシリアル�
 | USB ホスト | USB Type-A ポート (USB 2.0 High-Speed) |
 | TTL UART | Port A（GPIO53/54, UART1）またはMBUS（GPIO6/7, UART2）を設定画面から選択 |
 
+LCDはILI9881C + GT911、ST7123、ST7121を自動識別します。ST7121/ST7123では、LCD_RSTをLOW出力した後、HIGH出力ではなく入力プルアップで解除します。自動識別前の準備とIOエキスパンダ初期化も同じ要件に合わせています。旧ILI9881C版の本リセットは従来のLOW/HIGH出力を維持します。修正内容と実機の確認項目は[`docs/lcd_startup_fix.md`](docs/lcd_startup_fix.md)を参照してください。
+
 ## ターミナル仕様
 
 | 項目 | Small フォント | Large フォント（デフォルト） | Large 80列 |
@@ -370,11 +372,19 @@ Dictionary Editorの**Add / Promote**、**Delete Exact**、**Save Learning**、�
 | `ESC # 8` | DECALN（画面テスト用 E 文字フィル） |
 | `ESC ( ) * +` | 文字セット指定（無視） |
 
+## 起動停止・LCD異常の診断
+
+起動時はUSB-Cのデバッグログへ、`boot_diag: START`、段階ごとの`ENTER`／`LEAVE`、正常なメインループ到達時の`COMPLETE`を出力します。リセット理由、各処理の経過時間、内部RAM・PSRAMの空き、mainタスクの最小残スタックも記録します。段階の処理が5秒以上続く間は、画面更新を使わず`WAIT stage=...`を5秒ごとに出します。起動完了・明示的エラー時には監視タイマーを停止します。
+
+LCD識別はFW読取りの試行とフォールバック理由を記録します。DSIは初回リフレッシュの受信と描画要求エラーを記録し、リフレッシュ待ちが続く場合は`DSI refresh WAIT`を低頻度で出します。タイムアウトを描画完了として扱わず、使用中の表示バッファは保持します。
+
+ステータスの`Initializing`はアプリが設定する起動時の仮表示です。残っている場合は、USB-Cで**起動冒頭から**ログを採取してください。設定のLog LevelはINFO以上にし、`boot_diag`、`m5tab5`、`lvgl_disp`周辺を含む全体を保存します。**RX Log (SD)**は接続先の受信データを保存する別機能で、この診断ログは入りません。採取例と読み方は[`docs/lcd_startup_fix.md`](docs/lcd_startup_fix.md)にあります。
+
 ## ビルド方法
 
 ### 前提条件
 
-- **ESP-IDF v5.5.4**。既存端末機能はこの版で実機確認済みですが、本ブランチで追加したSDファイル転送の実機確認はまだです。ビルド・ホスト試験結果は[`docs/sd_file_transfer_validation.md`](docs/sd_file_transfer_validation.md)を参照してください。本プロジェクトは`driver/sdmmc_host.h`と`esp_driver_sdmmc`を使用するため、v5.5.4未満はサポート対象外です。v5.5.6では後述のUSB構成選択パッチの適用・逆適用は確認済みですが、アプリケーション全体のビルド・実機動作は未検証です。
+- **ESP-IDF v5.5.4**。今回のLCDリセット・起動診断の改修後もフルビルドとホスト回帰試験が成功しました。既存端末機能はこの版で実機確認済みですが、SDファイル転送と今回のLCD修正は実機未確認です。今回の検証は[`docs/lcd_startup_fix.md`](docs/lcd_startup_fix.md)、前回の転送検証は[`docs/sd_file_transfer_validation.md`](docs/sd_file_transfer_validation.md)を参照してください。本プロジェクトは`driver/sdmmc_host.h`と`esp_driver_sdmmc`を使用するため、v5.5.4未満はサポート対象外です。v5.5.6では後述のUSB構成選択パッチの適用・逆適用は確認済みですが、アプリケーション全体のビルド・実機動作は未検証です。
 - ESP32-P4 ターゲットのサポート
 
 ### ビルド手順
@@ -564,7 +574,7 @@ bell_audio_task（Sound時のみ初回にES8388/I2S初期化）
 - **alternate screen buffer** — `CSI ? 1049 h/l`は未実装のため、`vim`、`less`、`top`、`tmux`など全画面アプリケーションの画面復元・履歴分離は一般的なxtermほど正確ではない
 - **MBUS共有制約** — MBUS UART2を使う間は、MBUSピン15/16（GPIO7/GPIO6）を使用する拡張モジュールを併用不可
 - **SDファイル転送** — 単一ファイル、2GiB−1byteまで。Plain受信、YMODEM-g、切断後resume、複数ファイルの全バッチ受信は未対応。ホスト試験とは別にTab5でのUSB/UART/SD/タッチ確認が必要
-- **起動時のまれなハング** — USB ホスト初期化中に稀に停止することがある（調査中）
+- **起動時のまれな停止・ST7121版の表示異常** — 公式要件に未対応だったTDDIのLCD_RST制御を修正し、起動段階・LCD識別・DSI待ちの診断ログを追加。水色点滅とInitializing残存の実機での解消確認は未実施。USBホスト初期化前後の停止も、最後の段階ログから切り分ける
 
 ## ライセンス
 
