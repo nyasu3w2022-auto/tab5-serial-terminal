@@ -13,6 +13,7 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_ops.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "esp_idf_version.h"
@@ -58,6 +59,9 @@ typedef struct {
     lv_display_t *disp_drv;
     lv_display_rotation_t current_rotation;
     SemaphoreHandle_t trans_sem;
+    bool first_refresh_logged;
+    uint32_t draw_failures;
+    int64_t last_draw_error_us;
 
 #if lvgl_PORT_PPA_SUPPORTED
     // PPA rotation context (ESP32-P4 only)
@@ -87,6 +91,18 @@ typedef struct {
  ******************************************************************************/
 static void disp_flush_callback(lv_display_t *drv, const lv_area_t *area, uint8_t *color_map);
 static void disp_resolution_changed_cb(lv_event_t *e);
+
+static void report_draw_error(lvgl_disp_ctx_t *ctx, esp_err_t error)
+{
+    const int64_t now = esp_timer_get_time();
+    ++ctx->draw_failures;
+    if (ctx->draw_failures == 1 || now - ctx->last_draw_error_us >= 5000000) {
+        ESP_LOGE(TAG, "draw_bitmap failed: %s (failures=%lu, rot=%d, ppa=%u, tear=%u)",
+                 esp_err_to_name(error), (unsigned long)ctx->draw_failures,
+                 ctx->current_rotation, ctx->flags.use_ppa, ctx->flags.avoid_tearing);
+        ctx->last_draw_error_us = now;
+    }
+}
 
 #if lvgl_PORT_PPA_SUPPORTED
 /*******************************************************************************
@@ -308,12 +324,37 @@ static void disp_flush_callback(lv_display_t *drv, const lv_area_t *area, uint8_
             }
 #endif
             ESP_LOGD(TAG, "DSI flush: draw_bitmap(0,0,%ld,%ld), buf=%p", phys_w, phys_h, draw_buf);
-            esp_lcd_panel_draw_bitmap(ctx->panel_handle, 0, 0, phys_w, phys_h, draw_buf);
+            const esp_err_t draw_ret = esp_lcd_panel_draw_bitmap(ctx->panel_handle, 0, 0, phys_w, phys_h, draw_buf);
+            if (draw_ret != ESP_OK) {
+                report_draw_error(ctx, draw_ret);
+                // No transfer was accepted, so no completion callback is due.
+                lv_disp_flush_ready(drv);
+                return;
+            }
 
-            // Wait for vsync
+            // Preserve buffer ownership until a real refresh callback arrives.
+            // Periodic diagnostics replace the silent unbounded wait; never
+            // pretend a timeout completed a frame and reuse an active buffer.
             if (ctx->trans_sem) {
                 xSemaphoreTake(ctx->trans_sem, 0);
-                xSemaphoreTake(ctx->trans_sem, portMAX_DELAY);
+                uint32_t waited_seconds = 0;
+                while (xSemaphoreTake(ctx->trans_sem, pdMS_TO_TICKS(1000)) != pdTRUE) {
+                    ++waited_seconds;
+                    if (waited_seconds == 1 || waited_seconds % 5 == 0) {
+                        ESP_LOGE(TAG, "DSI refresh WAIT: %lus without callback (rot=%d, ppa=%u, tear=%u); buffer retained",
+                                 (unsigned long)waited_seconds, ctx->current_rotation,
+                                 ctx->flags.use_ppa, ctx->flags.avoid_tearing);
+                    }
+                }
+                if (waited_seconds) {
+                    ESP_LOGW(TAG, "DSI refresh resumed after at least %lus", (unsigned long)waited_seconds);
+                }
+                if (!ctx->first_refresh_logged) {
+                    ESP_LOGI(TAG, "First DSI refresh received (physical=%lux%lu, rot=%d, ppa=%u, tear=%u)",
+                             (unsigned long)ctx->hres, (unsigned long)ctx->vres,
+                             ctx->current_rotation, ctx->flags.use_ppa, ctx->flags.avoid_tearing);
+                    ctx->first_refresh_logged = true;
+                }
             }
         }
         lv_disp_flush_ready(drv);
@@ -339,8 +380,13 @@ static void disp_flush_callback(lv_display_t *drv, const lv_area_t *area, uint8_
     }
 
     // Partial update mode (default path) or DSI without avoid_tearing
-    esp_lcd_panel_draw_bitmap(ctx->panel_handle, draw_area.x1, draw_area.y1, draw_area.x2 + 1, draw_area.y2 + 1,
-                              draw_buf);
+    const esp_err_t draw_ret = esp_lcd_panel_draw_bitmap(ctx->panel_handle, draw_area.x1, draw_area.y1,
+                                                       draw_area.x2 + 1, draw_area.y2 + 1, draw_buf);
+    if (draw_ret != ESP_OK) {
+        report_draw_error(ctx, draw_ret);
+        lv_disp_flush_ready(drv);
+        return;
+    }
 
     // For non-DSI displays or DSI without avoid_tearing,
     // flush_ready is called by panel IO callback or here for DSI
@@ -661,7 +707,14 @@ lv_display_t *lvgl_port_add_disp_dsi(const lvgl_disp_cfg_t *disp_cfg, const lvgl
     } else {
         cbs.on_color_trans_done = dpi_panel_trans_done_cb;
     }
-    esp_lcd_dpi_panel_register_event_callbacks(ctx->panel_handle, &cbs, disp);
+    const esp_err_t cb_ret = esp_lcd_dpi_panel_register_event_callbacks(ctx->panel_handle, &cbs, disp);
+    if (cb_ret != ESP_OK) {
+        ESP_LOGE(TAG, "DPI callback registration failed: %s", esp_err_to_name(cb_ret));
+        // Startup cannot safely continue without the completion callback.
+        lvgl_port_unlock();
+        lvgl_port_remove_disp(disp);
+        return NULL;
+    }
 
     // For DSI + PPA rotation: don't use LVGL's software rotation
     // We already created display with rotated resolution, PPA handles the actual rotation

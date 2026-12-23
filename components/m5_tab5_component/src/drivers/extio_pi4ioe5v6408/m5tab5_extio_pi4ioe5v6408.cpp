@@ -39,9 +39,9 @@ static esp_err_t pi4io_modify_bit(i2c_bus_device_handle_t dev, uint8_t reg, uint
     esp_err_t err = pi4io_read_reg(dev, reg, &val);
     if (err != ESP_OK) return err;
     if (set) {
-        val |= (1u << bit);
+        val = static_cast<uint8_t>(val | (1u << bit));
     } else {
-        val &= ~(1u << bit);
+        val = static_cast<uint8_t>(val & ~(1u << bit));
     }
     return pi4io_write_reg(dev, reg, val);
 }
@@ -106,42 +106,45 @@ esp_err_t m5tab5_extio_pi4ioe5v6408_descriptor_init(m5tab5_runtime_t* runtime)
     //   P2 = EXT5V_EN            （输出，HIGH，外?5 V 使能?
     //   P3 = unused              (output, LOW)
     //   P3 = unused              （输出，LOW?
-    //   P4 = LCD_RST             (output, HIGH, LCD out of reset)
-    //   P4 = LCD_RST             （输出，HIGH，LCD 处于非复位状态）
+    //   P4 = LCD_RST             (input pull-up; never drive TDDI reset HIGH)
     //   P5 = TP_RST              (output, HIGH, touch out of reset)
     //   P5 = TP_RST              （输出，HIGH，触摸控制器处于非复位状态）
     //   P6 = CAM_RST             (output, HIGH, camera out of reset)
     //   P6 = CAM_RST             （输出，HIGH，摄像头处于非复位状态）
     //   P7 = HP_DET              (input)
     //   P7 = HP_DET              （输入）
-    // IO_DIR: 1 means output. P0-P6 are outputs, P7 is input -> 0b0111_1111 = 0x7F.
-    // IO_DIR? 表示输出。P0 ?P6 为输出，P7 为输入，对应 0b0111_1111 = 0x7F?
-    err = pi4io_write_reg(s_dev_ctx.i2c_dev, M5TAB5_PI4IO_REG_IO_DIR, 0x7F);
+    // runtime has no variant field. Start safely for an unknown/TDDI panel;
+    // the board reset sequence restores push-pull release for ILI9881C only.
+    err = m5tab5_extio_pi4ioe5v6408_set_pin_mode(
+        &s_dev_ctx, M5TAB5_EXTIO_PI4IOE5V6408_PIN_4, M5TAB5_EXTIO_PI4IOE5V6408_PIN_INPUT_PULLUP);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "init: LCD_RST input-pullup failed: %s (rc=%d)", esp_err_to_name(err), (int)err);
+        return err;
+    }
+    // IO_DIR: P4 and P7 are inputs; other low-chip pin directions unchanged.
+    err = pi4io_write_reg(s_dev_ctx.i2c_dev, M5TAB5_PI4IO_REG_IO_DIR, 0x6F);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "init: IO_DIR write failed: %s", esp_err_to_name(err));
         return err;
     }
-    // OUT_HI_Z: 1 means Hi-Z. Drive all outputs actively -> 0x00. / OUT_HI_Z ?1
-    // 表示高阻态，这里将全部输出脚主动驱动，因此写?0x00?
-    err = pi4io_write_reg(s_dev_ctx.i2c_dev, M5TAB5_PI4IO_REG_OUT_HI_Z, 0x00);
+    // Keep P4 high-Z even if its direction is subsequently changed.
+    err = pi4io_write_reg(s_dev_ctx.i2c_dev, M5TAB5_PI4IO_REG_OUT_HI_Z, 0x10);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "init: OUT_HI_Z write failed: %s", esp_err_to_name(err));
         return err;
     }
-    // OUT_STATE: P2=H P4=H P5=H P6=H -> 0b0111_0100 = 0x74.
-    // OUT_STATE：P2=H、P4=H、P5=H、P6=H，对?0b0111_0100 = 0x74?
+    // P4's latch stays LOW, ready for the subsequent reset assertion.
+    // All unrelated output defaults remain unchanged (P2/P5/P6 HIGH).
     // P1 = SPK_EN stays LOW, so the audio subsystem remains on hold and the amplifier is off by default.
     // P1 = SPK_EN 保持 LOW，因此音频子系统处于保持状态，功放默认关闭?
     // P0 = RF_PTH stays LOW, which selects the internal antenna.
     // P0 = RF_PTH 保持 LOW，对应选择内置天线?
-    // LCD_RST, TP_RST, and CAM_RST are released from reset; EXT5V_EN is HIGH.
-    // LCD_RST、TP_RST、CAM_RST 均已释放复位；EXT5V_EN ?HIGH?
-    err = pi4io_write_reg(s_dev_ctx.i2c_dev, M5TAB5_PI4IO_REG_OUT_STATE, 0x74);
+    err = pi4io_write_reg(s_dev_ctx.i2c_dev, M5TAB5_PI4IO_REG_OUT_STATE, 0x64);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "init: OUT_STATE write failed: %s", esp_err_to_name(err));
         return err;
     }
-    ESP_LOGI(TAG, "ADDR_LOW(0x43): LCD_RST=H TP_RST=H CAM_RST=H EXT5V_EN=H SPK_EN=L");
+    ESP_LOGI(TAG, "ADDR_LOW(0x43): variant=unidentified LCD_RST=input-pullup rc=0 TP_RST=H CAM_RST=H EXT5V_EN=H SPK_EN=L");
 
     runtime->ioexpander_handle = &s_dev_ctx;
 
@@ -278,13 +281,16 @@ esp_err_t m5tab5_extio_pi4ioe5v6408_set_pin_mode(m5tab5_extio_pi4ioe5v6408_t* de
             return err;
 
         case M5TAB5_EXTIO_PI4IOE5V6408_PIN_INPUT_PULLUP:
-            err = pi4io_modify_bit(dev->i2c_dev, M5TAB5_PI4IO_REG_IO_DIR, pin, false);
-            if (err != ESP_OK) return err;
-            err = pi4io_modify_bit(dev->i2c_dev, M5TAB5_PI4IO_REG_OUT_HI_Z, pin, true);
+            // Prepare the pull-up before releasing an actively driven LOW.
+            // In particular, TDDI LCD_RST must never pass through output-HIGH
+            // or a floating input between reset assertion and release.
+            err = pi4io_modify_bit(dev->i2c_dev, M5TAB5_PI4IO_REG_PULL_SELECT, pin, true);
             if (err != ESP_OK) return err;
             err = pi4io_modify_bit(dev->i2c_dev, M5TAB5_PI4IO_REG_PULL_ENABLE, pin, true);
             if (err != ESP_OK) return err;
-            err = pi4io_modify_bit(dev->i2c_dev, M5TAB5_PI4IO_REG_PULL_SELECT, pin, true);
+            err = pi4io_modify_bit(dev->i2c_dev, M5TAB5_PI4IO_REG_OUT_HI_Z, pin, true);
+            if (err != ESP_OK) return err;
+            err = pi4io_modify_bit(dev->i2c_dev, M5TAB5_PI4IO_REG_IO_DIR, pin, false);
             return err;
 
         case M5TAB5_EXTIO_PI4IOE5V6408_PIN_INPUT_PULLDOWN:

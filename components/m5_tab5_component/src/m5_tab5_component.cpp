@@ -26,6 +26,7 @@
 #include "drivers/touch_gt911/m5tab5_touch_gt911.h"
 #include "drivers/touch_st7121/m5tab5_touch_st7121.h"
 #include "drivers/touch_st7123/m5tab5_touch_st7123.h"
+#include "m5tab5_display_reset.h"
 
 #include <new>
 
@@ -71,7 +72,7 @@ esp_err_t m5tab5_init_optional_driver(const m5tab5_device_driver_descriptor_t* d
     return driver->init(runtime);
 }
 
-esp_err_t m5tab5_pulse_display_reset(m5tab5_runtime_t* runtime)
+esp_err_t m5tab5_pulse_display_reset(m5tab5_runtime_t* runtime, const m5tab5_variant_descriptor_t* variant)
 {
     const char* TAG = m5tab5_driver_log_tag();
 
@@ -81,46 +82,37 @@ esp_err_t m5tab5_pulse_display_reset(m5tab5_runtime_t* runtime)
 
     auto* dev = static_cast<m5tab5_extio_pi4ioe5v6408_t*>(runtime->ioexpander_handle);
 
-    // Match UserDemo bsp_reset_tp() exactly:
-    //   gpio_reset_pin(GPIO23) ?GPIO_MODE_DISABLE + internal pullup
-    //   TP_RST LOW 100ms ?TP_RST HIGH ?wait 100ms
-    // GPIO23 floats HIGH via internal pullup ?GT911 latches address 0x14.
-    // INT SYNC is NOT done here; it will be done in exit_sleep after GT911 init.
-    // ?UserDemo bsp_reset_tp() 完全一致：
-    //   GPIO23 通过内部上拉浮空高电??GT911 锁定地址 0x14
-    //   INT SYNC 不在这里做，而是?GT911 init 后的 exit_sleep 中执行?
-    gpio_reset_pin(M5TAB5_PIN_LCD_TOUCH_INT);
-
-    ESP_LOGI(TAG, "reset pulse: LCD_RST and TP_RST before display init");
-    ESP_RETURN_ON_ERROR(m5tab5_extio_pi4ioe5v6408_write_pin(
-                            dev, static_cast<M5TAB5_ExtIo_PI4IOE5V6408_Pin>(M5TAB5_EXTIO_ADDR_LOW_LCD_RST), false),
-                        TAG, "drive LCD_RST low failed");
-    ESP_RETURN_ON_ERROR(m5tab5_extio_pi4ioe5v6408_write_pin(
-                            dev, static_cast<M5TAB5_ExtIo_PI4IOE5V6408_Pin>(M5TAB5_EXTIO_ADDR_LOW_TP_RST), false),
-                        TAG, "drive TP_RST low failed");
-    vTaskDelay(pdMS_TO_TICKS(100));
-
-    ESP_RETURN_ON_ERROR(m5tab5_extio_pi4ioe5v6408_write_pin(
-                            dev, static_cast<M5TAB5_ExtIo_PI4IOE5V6408_Pin>(M5TAB5_EXTIO_ADDR_LOW_LCD_RST), true),
-                        TAG, "drive LCD_RST high failed");
-    ESP_RETURN_ON_ERROR(m5tab5_extio_pi4ioe5v6408_write_pin(
-                            dev, static_cast<M5TAB5_ExtIo_PI4IOE5V6408_Pin>(M5TAB5_EXTIO_ADDR_LOW_TP_RST), true),
-                        TAG, "drive TP_RST high failed");
-    vTaskDelay(pdMS_TO_TICKS(100));
-
-    return ESP_OK;
+    // Preserve TP_RST's LOW/HIGH pulse and GT911 INT/address behavior.
+    // Only LCD_RST's release changes for the integrated ST712x controllers.
+    esp_err_t err = gpio_reset_pin(M5TAB5_PIN_LCD_TOUCH_INT);
+    if (err == ESP_OK) {
+        err = m5tab5_display_reset_sequence(dev, variant->variant_id,
+                                           [](uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); });
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "display reset variant=%s mode=%s failed: %s (rc=%d)", variant->id,
+                 m5tab5_lcd_reset_mode(variant->variant_id), esp_err_to_name(err), (int)err);
+    } else {
+        ESP_LOGI(TAG, "display reset variant=%s mode=%s rc=0 low=100ms settle=100ms TP_RST=output-low/high",
+                 variant->id, m5tab5_lcd_reset_mode(variant->variant_id));
+    }
+    return err;
 }
 
 }  // namespace
 
 esp_err_t m5tab5_component::begin(const m5tab5_component_config_t& config)
 {
+    const char* TAG = m5tab5_driver_log_tag();
     active_config_  = config;
     runtime_        = {};
+    ESP_LOGI(TAG, "board.begin variant-resolve begin requested=%u", static_cast<unsigned>(config.variant_id));
     active_variant_ = m5tab5_resolve_variant(config);
     if (active_variant_ == nullptr) {
+        ESP_LOGE(TAG, "board.begin variant-resolve failed rc=%d", (int)ESP_ERR_NOT_FOUND);
         return ESP_ERR_NOT_FOUND;
     }
+    ESP_LOGI(TAG, "board.begin variant-resolve ready variant=%s rc=0", active_variant_->id);
 
     esp_err_t err = ESP_OK;
 
@@ -128,26 +120,36 @@ esp_err_t m5tab5_component::begin(const m5tab5_component_config_t& config)
     // Initialize the IO expander before the display because PI4IOE5V6408 controls LCD_RST (P4)
     // and TP_RST (P5) via its output pins.
     // 必须先初始化 IO 扩展器，再初始化显示，因?PI4IOE5V6408 通过输出引脚控制 LCD_RST（P4）和 TP_RST（P5）?
-    // The LCD must not be initialized while those lines are floating or held low by the chip's
-    // power-on Hi-Z default.
-    // 当这些线仍处于悬空状态，或因芯片上电默认高阻而被拉低时，不能初始?LCD?
+    // LCD_RST is safely pulled up at expander init, then pulsed with the
+    // resolved panel's release mode (input-pullup for ST7121/ST7123).
     if (config.enable_optional_drivers) {
+        ESP_LOGI(TAG, "board.begin extio begin variant=%s", active_variant_->id);
         err = m5tab5_init_optional_driver(active_variant_->ioexpander, &runtime_);
         if (err != ESP_OK) {
+            ESP_LOGE(TAG, "board.begin extio failed variant=%s: %s (rc=%d)",
+                     active_variant_->id, esp_err_to_name(err), (int)err);
             return err;
         }
+        ESP_LOGI(TAG, "board.begin extio ready variant=%s rc=0", active_variant_->id);
 
-        err = m5tab5_pulse_display_reset(&runtime_);
+        ESP_LOGI(TAG, "board.begin reset begin variant=%s mode=%s", active_variant_->id,
+                 m5tab5_lcd_reset_mode(active_variant_->variant_id));
+        err = m5tab5_pulse_display_reset(&runtime_, active_variant_);
         if (err != ESP_OK) {
             return err;
         }
+        ESP_LOGI(TAG, "board.begin reset ready variant=%s rc=0", active_variant_->id);
     }
 #endif
 
+    ESP_LOGI(TAG, "board.begin display begin variant=%s", active_variant_->id);
     err = m5tab5_init_display(active_variant_, &runtime_);
     if (err != ESP_OK) {
+        ESP_LOGE(TAG, "board.begin display failed variant=%s: %s (rc=%d)",
+                 active_variant_->id, esp_err_to_name(err), (int)err);
         return err;
     }
+    ESP_LOGI(TAG, "board.begin display ready variant=%s rc=0", active_variant_->id);
 
 #if !CONFIG_M5_TAB5_ENABLE_OPTIONAL_DRIVER_INIT
     return ESP_OK;
@@ -160,10 +162,14 @@ esp_err_t m5tab5_component::begin(const m5tab5_component_config_t& config)
     // Initialize touch after the LCD because ST7123 is a TDDI chip whose I2C touch interface
     // becomes active only after the DSI display has been initialized.
     // 触摸初始化必须放?LCD 之后，因?ST7123 属于 TDDI 芯片，只有在 DSI 显示初始化完成后，其 I2C 触摸接口才会生效?
+    ESP_LOGI(TAG, "board.begin touch begin variant=%s", active_variant_->id);
     err = m5tab5_init_optional_driver(active_variant_->touch, &runtime_);
     if (err != ESP_OK) {
+        ESP_LOGE(TAG, "board.begin touch failed variant=%s: %s (rc=%d)",
+                 active_variant_->id, esp_err_to_name(err), (int)err);
         return err;
     }
+    ESP_LOGI(TAG, "board.begin touch ready variant=%s rc=0", active_variant_->id);
 
     return ESP_OK;
 }

@@ -25,3 +25,22 @@ g++ -std=c++17 -Wall -Wextra -Werror -I. \
 SD受信ログの実装は、ESP-IDF v5.5.4の`xRingbufferCreateWithCaps`、FreeRTOSタスク、FatFs VFS、SDMMCを使うため、ホストでは構文検査のみを行います。ロガーの状態遷移、実カード容量、`fflush`/`fsync`、カード抜去、書込み禁止、Dictionary Editorとの排他、USB／Port A／MBUSの連続受信は実機確認対象です。詳細な確認表は[`docs/sd_serial_log_design.md`](../docs/sd_serial_log_design.md)にあります。
 
 後者2件は`esp_heap_caps.h`、LVGL色型、ESPログを最小スタブ化してASan/UBSan付きで実行しています。スタブはESP-IDF本体の動作を置き換えるものではないため、PSRAM残量、MIPI-DSI描画、USB/UART連続受信、タッチ操作、SDMMCはTab5実機での`idf.py build`・フラッシュ後に確認してください。
+
+## LCDリセットと起動診断（2026-12-22追加）
+
+以下はシェルのカレントディレクトリに依存しません。`/absolute/path/tab5-serial-terminal`を実際のプロジェクトの絶対パスに置き換えます。g++とPython 3が必要です。
+
+```bash
+bash /absolute/path/tab5-serial-terminal/tests/tab5_display_reset_host_test.sh
+bash /absolute/path/tab5-serial-terminal/tests/boot_diagnostics_host_test.sh
+python3 /absolute/path/tab5-serial-terminal/tests/lvgl_flush_diagnostics_host_test.py
+python3 /absolute/path/tab5-serial-terminal/tools/run_file_transfer_tests.py --storage
+```
+
+LCD試験は、本番のIOエキスパンダドライバ、自動識別ソース、ボードが使用する共通リセット関数を実行します。ST7121/ST7123のP4がHIGH出力にならないこと、プルアップ準備の順序、ILI9881CのHIGH出力解除、P5パルス、無関係なピンの保持、各I2Cトランザクションでの故障中断、GT911前処理、FWの有限回再試行、raw-I2C経路、識別失敗ログ、一時DSIの後処理を確認します。
+
+起動診断試験は本番の`boot_diagnostics.cpp`をリンクし、リセット理由、段階順序、時間、メモリー値、5秒境界のWAIT、段階変更時の時間リセット、正常・失敗終了時のタイマー停止/解放、タイマー作成/開始失敗時の継続を確認します。
+
+flush試験は、本番ソースから変更せず取り込んだflush関数とエラーログ関数を最小LVGL/DSIスタブで実行します。描画エラー時に通知を待たないこと、正常描画では通知前にバッファを完了解放しないこと、待機ログの頻度、通知再開、初回通知の一度だけの記録、PPA失敗、lastでないflushを確認します。本番ポート全体のホストリンクではありません。
+
+追加3試験はC++20の厳格警告とASan/UBSan付きです。実電圧、I2C安定性、PPA、DSI走査、ISRタイミング、水色点滅の再現は実機試験の対象です。
