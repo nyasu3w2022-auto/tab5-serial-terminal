@@ -2,6 +2,12 @@
 
 M5Stack TAB5 (ESP32-P4) 向けの VT100 互換スタンドアロンシリアルターミナルです。USBホスト、Port A TTL UART、MBUS TTL UARTを選択して、シリアル機器と双方向通信を行えます。
 
+## ブランチの運用
+
+今後の開発基準は **`feature/sd-serial-log`** です。2026-12-23に`feature/sd-file-transfer`と`fix/tab5-tddi-startup`を順にマージし、SDファイル転送とST7121/ST7123のLCDリセット修正・起動診断を取り込みました。GitHubの既定ブランチも`feature/sd-serial-log`です。
+
+**`master`**（本リポジトリの基本機能ブランチ）は`b78f4f8`のLocal Echo追加までの版を保存します。通常の追加開発はここへマージせず、`feature/sd-serial-log`側で進めます。取り込み元のブランチは作業履歴として残します。
+
 ## 特徴
 
 - **USB ホスト CDC-ACM 対応** — VCP チップ（CH34x / CP210x / FTDI）および標準 CDC-ACM デバイス（Raspberry Pi USB ガジェット等）に対応

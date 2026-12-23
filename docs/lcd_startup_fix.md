@@ -2,6 +2,8 @@
 
 2026-12-22（調査開始は12月21日）。`feature/sd-file-transfer`の`f5b39d0`を基に、`fix/tab5-tddi-startup`で改修しました。SDファイル転送・IME・SD受信ログを含む構成を維持し、masterへのマージは行いません。
 
+2026-12-23に、SDファイル転送と本修正を`feature/sd-serial-log`へ順にマージしました。今後はこのブランチを開発基準にします。基本機能の`master`は変更していません。
+
 ## 修正する問題
 
 M5Stack公式の[Tab5資料「Tab5 Screen Reset」](https://docs.m5stack.com/en/core/Tab5)では、ST7121/ST7123のLCD_RST（PI4IOE5V6408、0x43のP4）を、LOW時は出力、解除時は入力プルアップにするよう指定しています。HIGHを出力し続けるとI2C通信の安定性に影響するとされています。
