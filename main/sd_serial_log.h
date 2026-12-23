@@ -74,3 +74,14 @@ bool sd_serial_log_pause_for_sd_operation(uint32_t timeout_ms);
 
 /** Resume appending after the matching pause_for_sd_operation() call. */
 void sd_serial_log_resume_after_sd_operation();
+
+/**
+ * Transfer-only producer barrier + full accepted-queue/in-flight drain.
+ * Rejects new enqueues without DROP or persistent setting changes; success
+ * requires fflush/fsync/close. Caller must hold a logical SD lease, but must
+ * NOT hold the SD I/O mutex while waiting. False prevents transfer start.
+ * Always pair (including failure/timeout) with resume_after_transfer, only
+ * AFTER closing transfer files and releasing the lease.
+ */
+bool sd_serial_log_drain_and_suspend_for_transfer(uint32_t timeout_ms);
+void sd_serial_log_resume_after_transfer();

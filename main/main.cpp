@@ -47,6 +47,8 @@
 #include "dictionary_ui.h"
 #include "sd_dictionary.h"
 #include "sd_serial_log.h"
+#include "file_transfer.h"
+#include "file_transfer_ui.h"
 
 static const char *TAG = "main";
 
@@ -157,6 +159,7 @@ static void apply_ime_learning_save_mode(app_learning_save_mode_t mode)
 
 static void service_deferred_learning(void)
 {
+    if (file_transfer_owns_serial()) return;
     if (s_ime.learning_mode() != ime_learning_mode_t::DEFERRED) return;
 
     const size_t pending = s_ime.pending_learning_count();
@@ -390,7 +393,7 @@ static bool service_scrollback_touch(void)
 
     // Full-screen local overlays own all touch interaction. Requests that
     // arrived immediately before their creation are intentionally discarded.
-    if (settings_ui_is_open() || dictionary_ui_is_open()) return false;
+    if (settings_ui_is_open() || dictionary_ui_is_open() || file_transfer_ui_is_open() || file_transfer_owns_serial()) return false;
 
     bool changed = false;
     if (line_delta > 0) {
@@ -511,6 +514,11 @@ static bool handle_key_event(const key_event_msg_t *msg)
     bool ctrl = (msg->modifier & 0x01) != 0;
     bool alt  = (msg->modifier & 0x04) != 0;
     const size_t text_len = strlen(msg->str);
+    if (file_transfer_ui_is_open()) {
+        file_transfer_ui_handle_key(msg->str, ctrl, alt);
+        return false;
+    }
+    if (file_transfer_owns_serial()) return false;
 
     // While reading history, Esc is a local return-to-live command. Every
     // other key first returns to the live terminal, then follows its existing
@@ -535,6 +543,12 @@ static bool handle_key_event(const key_event_msg_t *msg)
         // The Dictionary Editor owns its local IME session. Only its own
         // close shortcut and the settings shortcut are allowed through.
         if (dictionary_ui_is_open() && k != 'D' && k != 'S') return true;
+        if (k == 'T') {
+            if (settings_ui_is_open() || dictionary_ui_is_open()) return false;
+            ime_ui_hide();
+            file_transfer_ui_open();
+            return false;
+        }
         if (k == 'S') {
             // Ctrl+Alt+S: toggle settings screen. The Dictionary Editor is a
             // separate full-screen local UI, so close it before opening settings.
@@ -731,6 +745,12 @@ static bool handle_key_event(const key_event_msg_t *msg)
     return false;
 }
 
+static void terminal_rx_emit(const uint8_t *data, size_t length)
+{
+    sd_serial_log_enqueue_rx(data, length);
+    for (size_t i = 0; i < length; ++i) vt100_process_byte(data[i]);
+}
+
 // ==============================================================
 // Application Entry Point
 // ==============================================================
@@ -815,6 +835,7 @@ extern "C" void app_main(void)
     init_ime_dictionary_storage();
     apply_ime_learning_save_mode(s_settings.learning_save_mode);
     serial_transport_init();
+    if (!file_transfer_init()) ESP_LOGW(TAG, "File transfer unavailable: worker/PSRAM allocation failed");
     // DSR/DA terminal responses use whichever transport is currently active.
     vt100_set_tx_cb(vt100_transport_tx_cb);
 
@@ -884,10 +905,23 @@ extern "C" void app_main(void)
         bool need_refresh = false;
         bool scrollback_view_changed = false;
         bool rx_processed_this_turn = false;
+        file_transfer_service(terminal_rx_emit);
+        file_transfer_ui_service();
+        static bool previous_transfer_owner = false;
+        const bool transfer_owner = file_transfer_owns_serial();
+        if (transfer_owner && !previous_transfer_owner) {
+            s_ime.reset();
+            ime_ui_hide();
+        }
+        if (!transfer_owner && previous_transfer_owner) {
+            term_mark_all_dirty();
+            need_refresh = true;
+        }
+        previous_transfer_owner = transfer_owner;
 
         // 1. Process screen log messages from other tasks
         screen_log_msg_t log_msg;
-        while (xQueueReceive(screen_logq, &log_msg, 0) == pdTRUE) {
+        while (!file_transfer_owns_serial() && xQueueReceive(screen_logq, &log_msg, 0) == pdTRUE) {
             for (const char *p = log_msg.msg; *p; p++) vt100_process_byte((uint8_t)*p);
             need_refresh = true;
         }
@@ -914,8 +948,18 @@ extern "C" void app_main(void)
                 // Copy raw received bytes before VT100 interpretation. The
                 // logger never waits here; a slow, full, removed, or read-only
                 // SD card must not make the terminal receiver fall behind.
-                sd_serial_log_enqueue_rx(rx_data, rx_len);
-                for (size_t i = 0; i < rx_len; i++) vt100_process_byte(rx_data[i]);
+                if (file_transfer_owns_serial()) {
+                    file_transfer_feed_rx(rx_data, rx_len);
+                } else {
+                    const bool auto_eligible = !settings_ui_is_open() && !dictionary_ui_is_open() &&
+                                               !file_transfer_ui_is_open();
+                    const size_t consumed = file_transfer_auto_feed(rx_data, rx_len, auto_eligible, terminal_rx_emit);
+                    if (file_transfer_owns_serial()) {
+                        s_ime.reset(); ime_ui_hide();
+                        file_transfer_ui_open();
+                        if (consumed < rx_len) file_transfer_feed_rx(rx_data + consumed, rx_len - consumed);
+                    }
+                }
                 vRingbufferReturnItem(rx_rb, rx_data);
                 rx_processed += rx_len;
                 rx_processed_this_turn = true;
@@ -924,7 +968,7 @@ extern "C" void app_main(void)
                 // for every intermediate binary chunk cannot show progress,
                 // yet it takes time away from RX decoding and can cause the
                 // very ring overflow this path is meant to avoid.
-                if (!settings_ui_is_open() && !vt100_is_processing_control_string()) {
+                if (!settings_ui_is_open() && !dictionary_ui_is_open() && !file_transfer_ui_is_open() && !file_transfer_owns_serial() && !vt100_is_processing_control_string()) {
                     need_refresh = true;
                 }
             }
@@ -932,7 +976,7 @@ extern "C" void app_main(void)
             // A rejected source packet can contain the Sixel ST. Once queued
             // bytes have led the parser into DCS/Sixel state, discard the
             // damaged body instead of allowing the parser to wait forever.
-            if (usb_take_rx_overflow_bytes() > 0) {
+            if (usb_take_rx_overflow_bytes() > 0 && !file_transfer_owns_serial()) {
                 vt100_recover_from_rx_overflow();
                 need_refresh = true;
             }
@@ -941,7 +985,7 @@ extern "C" void app_main(void)
             // terminating ST was the only byte lost. It also bounds malformed
             // remote DCS input independently of ring-buffer pressure.
             const TickType_t now = xTaskGetTickCount();
-            if (vt100_is_processing_control_string() &&
+            if (!file_transfer_owns_serial() && vt100_is_processing_control_string() &&
                 (TickType_t)(now - last_rx_activity_tick) >=
                     pdMS_TO_TICKS(RX_CONTROL_STRING_IDLE_TIMEOUT_MS)) {
                 ESP_LOGW(TAG, "Aborting incomplete DCS/Sixel after %u ms without RX",
@@ -954,7 +998,7 @@ extern "C" void app_main(void)
         // BEL does not modify terminal cells, so it needs no terminal redraw.
         // Its visual/audio work is deferred until all RX bytes in this turn
         // have been parsed and is independently coalesced by both consumers.
-        service_terminal_bell_events();
+        if (!file_transfer_ui_is_open() && !file_transfer_owns_serial()) service_terminal_bell_events();
 
         // The SD worker never touches LVGL. Reflect asynchronous state changes
         // (mount, full card, removal, queue drop, retry) from this main task.
@@ -966,7 +1010,7 @@ extern "C" void app_main(void)
         scrollback_view_changed = service_scrollback_touch();
         need_refresh = need_refresh || scrollback_view_changed;
 
-        if (need_refresh) {
+        if (need_refresh && !file_transfer_ui_is_open() && !file_transfer_owns_serial()) {
             term_refresh_display();
             // Avoid invalidating the status label for every received packet
             // while the history view is frozen. A local drag/tap refreshes it
@@ -987,7 +1031,7 @@ extern "C" void app_main(void)
         const TickType_t key_wait = rx_processed_this_turn ? 0 : pdMS_TO_TICKS(5);
         if (xQueueReceive(key_q, &key_msg, key_wait) == pdTRUE) {
             bool kb_refresh = handle_key_event(&key_msg);
-            if (kb_refresh) {
+            if (kb_refresh && !file_transfer_ui_is_open() && !file_transfer_owns_serial()) {
                 term_refresh_display();
                 update_status_bar();
             }

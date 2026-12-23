@@ -45,6 +45,9 @@ static volatile bool s_enabled = false;
 static volatile bool s_stop_requested = false;
 static volatile bool s_pause_requested = false;
 static volatile bool s_pause_acknowledged = false;
+static volatile bool s_transfer_requested = false;
+static volatile bool s_transfer_acknowledged = false;
+static volatile bool s_transfer_failed = false;
 static volatile bool s_initialized = false;
 static volatile bool s_status_changed = false;
 static volatile sd_serial_log_status_t s_status = SD_SERIAL_LOG_OFF;
@@ -92,6 +95,7 @@ static bool status_is_terminal_failure(sd_serial_log_status_t status)
 static void set_status_locked(sd_serial_log_status_t status)
 {
     if (s_stop_requested && status_is_stop_error(status)) s_stop_error_seen = true;
+    if (s_transfer_requested && status_is_stop_error(status)) s_transfer_failed = true;
     if (s_status != status) {
         s_status = status;
         s_status_changed = true;
@@ -132,9 +136,10 @@ static bool has_worker_work()
 static bool reserve_enqueue(size_t len)
 {
     portENTER_CRITICAL(&s_state_mux);
-    const bool accepted = s_enabled && !s_stop_requested && s_status == SD_SERIAL_LOG_ON;
+    const bool accepted = s_enabled && !s_stop_requested && !s_transfer_requested &&
+                          s_status == SD_SERIAL_LOG_ON;
     if (accepted) {
-        ++s_enqueues_in_flight;
+        s_enqueues_in_flight = s_enqueues_in_flight + 1;
         // xRingbufferSend() makes data visible before it returns. Account for
         // the bytes first so release_queued_item() cannot win that race and
         // leave a late, permanent positive count that pins Log:FLUSH.
@@ -156,7 +161,7 @@ static void finish_enqueue(bool queued, size_t len)
         s_drop_seen = true;
         s_status_changed = true;
     }
-    if (s_enqueues_in_flight > 0) --s_enqueues_in_flight;
+    if (s_enqueues_in_flight > 0) s_enqueues_in_flight = s_enqueues_in_flight - 1;
     portEXIT_CRITICAL(&s_state_mux);
 }
 
@@ -208,6 +213,36 @@ static bool pause_acknowledged()
     const bool acknowledged = s_pause_acknowledged;
     portEXIT_CRITICAL(&s_state_mux);
     return acknowledged;
+}
+
+static bool is_transfer_requested()
+{
+    portENTER_CRITICAL(&s_state_mux);
+    const bool requested = s_transfer_requested;
+    portEXIT_CRITICAL(&s_state_mux);
+    return requested;
+}
+
+// Worker-only: no checked-out chunk exists at this loop boundary. Queued byte
+// accounting includes chunks currently visible inside a producer's send API.
+static bool handle_transfer_suspend()
+{
+    portENTER_CRITICAL(&s_state_mux);
+    const bool requested = s_transfer_requested;
+    const bool failed = s_transfer_failed;
+    const bool acknowledged = s_transfer_acknowledged;
+    const bool drained = s_enqueues_in_flight == 0 && s_queued_bytes == 0;
+    const bool undrainable = !drained && status_is_terminal_failure(s_status);
+    if (requested && undrainable) s_transfer_failed = true;
+    portEXIT_CRITICAL(&s_state_mux);
+    if (!requested) return false;
+    if (failed || acknowledged || undrainable) {
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(LOG_PAUSE_POLL_MS));
+        return true;
+    }
+    if (!drained) return false; // continue normal FIFO writes, never discard
+    // The worker loop below closes only at this verified drain boundary.
+    return false;
 }
 
 static void notify_worker()
@@ -416,6 +451,10 @@ static bool write_log_chunk(void *data, size_t len, size_t *bytes_until_sync,
         const bool partial_write = written < len;
         ESP_LOGW(TAG, "Serial log write failed: requested=%u written=%u errno=%d",
                  (unsigned)len, (unsigned)written, write_errno);
+        portENTER_CRITICAL(&s_state_mux);
+        s_drop_seen = true;
+        s_status_changed = true;
+        portEXIT_CRITICAL(&s_state_mux);
         set_status(status_from_errno(write_errno, partial_write));
         sd_dictionary_unlock();
         return false;
@@ -531,6 +570,23 @@ static void serial_log_task(void *)
     TickType_t next_retry = 0;
 
     while (true) {
+        if (handle_transfer_suspend()) continue;
+        if (is_transfer_requested()) {
+            portENTER_CRITICAL(&s_state_mux);
+            const bool drained = s_enqueues_in_flight == 0 && s_queued_bytes == 0;
+            portEXIT_CRITICAL(&s_state_mux);
+            if (drained) {
+                const bool success = close_file(true);
+                portENTER_CRITICAL(&s_state_mux);
+                if (s_transfer_requested) {
+                    s_transfer_acknowledged = success && !s_transfer_failed;
+                    s_transfer_failed = s_transfer_failed || !success;
+                    s_status_changed = true;
+                }
+                portEXIT_CRITICAL(&s_state_mux);
+                continue;
+            }
+        }
         if (!has_worker_work()) {
             // Normally a successful stop has already closed the file.  Do not
             // re-sync here: an earlier failure must remain FULL/RO/IO rather
@@ -581,7 +637,7 @@ static void serial_log_task(void *)
                 (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
                 continue;
             }
-            if (status_is_retryable(current) && next_retry != 0 &&
+            if (!is_transfer_requested() && status_is_retryable(current) && next_retry != 0 &&
                 (TickType_t)(now - next_retry) < pdMS_TO_TICKS(LOG_RETRY_MS)) {
                 (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
                 continue;
@@ -672,6 +728,12 @@ void sd_serial_log_configure(bool enabled)
     }
 
     portENTER_CRITICAL(&s_state_mux);
+    // Transfer owns a configuration-preserving barrier. Settings changes are
+    // prohibited by the coordinator, and cannot accidentally cancel it here.
+    if (s_transfer_requested) {
+        portEXIT_CRITICAL(&s_state_mux);
+        return;
+    }
     const bool was_enabled = s_enabled;
     if (enabled) {
         s_enabled = true;
@@ -733,7 +795,9 @@ const char *sd_serial_log_status_text()
     const sd_serial_log_status_t status = sd_serial_log_status();
     portENTER_CRITICAL(&s_state_mux);
     const bool dropped = s_drop_seen;
+    const bool transfer = s_transfer_requested && s_enabled;
     portEXIT_CRITICAL(&s_state_mux);
+    if (transfer && status == SD_SERIAL_LOG_ON) return dropped ? "XFR+DROP" : "XFR";
     if (dropped && status != SD_SERIAL_LOG_OFF && status != SD_SERIAL_LOG_MEM) {
         // Retain the primary media state too: for example NoSD+DROP must keep
         // retrying card mounts rather than being masked by queue pressure.
@@ -796,6 +860,46 @@ void sd_serial_log_resume_after_sd_operation()
     if (!s_initialized || s_task == nullptr) return;
     portENTER_CRITICAL(&s_state_mux);
     s_pause_requested = false;
+    portEXIT_CRITICAL(&s_state_mux);
+    notify_worker();
+}
+
+bool sd_serial_log_drain_and_suspend_for_transfer(uint32_t timeout_ms)
+{
+    portENTER_CRITICAL(&s_state_mux);
+    if (s_transfer_requested || s_pause_requested || s_stop_requested) {
+        portEXIT_CRITICAL(&s_state_mux);
+        return false;
+    }
+    // Linearization point: all later producer reservations are rejected.
+    s_transfer_requested = true;
+    s_transfer_acknowledged = false;
+    s_transfer_failed = false;
+    s_status_changed = true;
+    const bool worker_exists = s_initialized && s_task != nullptr;
+    if (!worker_exists) s_transfer_acknowledged = s_enqueues_in_flight == 0 && s_queued_bytes == 0;
+    portEXIT_CRITICAL(&s_state_mux);
+    notify_worker();
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t limit = pdMS_TO_TICKS(timeout_ms);
+    while (true) {
+        portENTER_CRITICAL(&s_state_mux);
+        const bool success = s_transfer_acknowledged && !s_transfer_failed;
+        const bool failed = s_transfer_failed;
+        portEXIT_CRITICAL(&s_state_mux);
+        if (success) return true;
+        if (failed || (TickType_t)(xTaskGetTickCount() - start) >= limit) return false;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+void sd_serial_log_resume_after_transfer()
+{
+    portENTER_CRITICAL(&s_state_mux);
+    s_transfer_requested = false;
+    s_transfer_acknowledged = false;
+    s_transfer_failed = false;
+    s_status_changed = true;
     portEXIT_CRITICAL(&s_state_mux);
     notify_worker();
 }

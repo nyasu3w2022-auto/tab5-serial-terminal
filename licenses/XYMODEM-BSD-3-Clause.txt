@@ -1,0 +1,37 @@
+/*
+ * Copyright 2001-2022 Georges Menie (www.menie.org)
+ * Modified by Thuffir in 2019.
+ * Copyright 2026 Tab5 serial terminal contributors.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ * 1. Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ * 3. Neither the name of the copyright holder nor the names of its contributors
+ *    may be used to endorse or promote products derived from this software
+ *    without specific prior written permission.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ *
+ * Source reviewed: https://www.menie.org/georges/embedded/xmodem-gb2019.html
+ * Protocol reference: https://techheap.packetizer.com/communications/modems/
+ *                    xmodem-ymodem_reference.html
+ * This is a new callback-based state machine, not a verbatim upstream import.
+ * Menie/Thuffir's packet layout/checking and stop-and-wait approach were the
+ * reference; upstream's void storage callbacks, truncation, unbounded flush,
+ * modulo duplicate bug and missing YMODEM lifecycle preclude direct reuse.
+ * The attribution/license is conservatively retained. CRC is a local bitwise
+ * CRC-16/XMODEM implementation (poly 1021, init 0), not an imported crc16 library.
+ */

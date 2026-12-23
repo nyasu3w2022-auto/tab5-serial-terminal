@@ -27,6 +27,14 @@ bool sd_dictionary_init();
 bool sd_dictionary_lock(uint32_t timeout_ms);
 void sd_dictionary_unlock();
 
+// Logical lease is separate from the short I/O mutex. owner must be a stable,
+// non-null address; leases are non-recursive and fail immediately on Busy.
+bool sd_dictionary_acquire_session(const void *owner, uint32_t timeout_ms = 1000);
+void sd_dictionary_release_session(const void *owner);
+bool sd_dictionary_session_owned_by(const void *owner);
+// Requires I/O mutex ownership and a mounted card; actual FAT cluster bytes.
+esp_err_t sd_dictionary_get_allocation_unit(uint64_t *cluster_bytes);
+
 /** Mount Tab5's microSD card as a FAT filesystem, without formatting it. */
 esp_err_t sd_dictionary_mount();
 

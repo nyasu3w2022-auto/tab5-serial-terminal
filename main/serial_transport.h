@@ -79,3 +79,14 @@ void serial_transport_send_window_size(void);
 
 /** Stop the currently active transport. */
 void serial_transport_stop(void);
+
+/** Exclusive transfer ownership blocks all ordinary terminal TX and configuration. */
+bool serial_transport_claim_transfer(uint32_t *generation);
+void serial_transport_release_transfer();
+bool serial_transport_transfer_owned();
+esp_err_t serial_transport_transfer_tx(const uint8_t *data, size_t len, uint32_t generation);
+uint32_t serial_transport_generation();
+uint32_t serial_transport_rx_error_generation();
+/** Callback-safe, nonblocking notifications (USB/UART driver callbacks). */
+void serial_transport_notify_connection_change();
+void serial_transport_notify_rx_error();

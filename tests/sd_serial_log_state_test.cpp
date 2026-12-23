@@ -55,5 +55,18 @@ int main()
     assert(sd_serial_log_is_enabled());
     assert(sd_serial_log_status() == SD_SERIAL_LOG_NO_SD);
     assert(std::strcmp(sd_serial_log_status_text(), "NoSD") == 0);
+
+    // The worker stub deliberately never runs: transfer drain must time out
+    // instead of claiming sync/close completed. Persistent ON stays untouched;
+    // NoSD must not be masked as XFR, and rejected enqueues are not DROP.
+    assert(!sd_serial_log_drain_and_suspend_for_transfer(0));
+    assert(sd_serial_log_is_enabled());
+    assert(std::strcmp(sd_serial_log_status_text(), "NoSD") == 0);
+    sd_serial_log_enqueue_rx(raw, sizeof(raw));
+    sd_serial_log_resume_after_transfer();
+    assert(sd_serial_log_is_enabled());
+    assert(std::strcmp(sd_serial_log_status_text(), "NoSD") == 0);
+    assert(sd_serial_log_take_status_changed());
+    assert(!sd_serial_log_take_status_changed());
     return 0;
 }

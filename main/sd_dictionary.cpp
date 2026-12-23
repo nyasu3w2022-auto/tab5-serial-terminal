@@ -7,6 +7,7 @@
 #include "sd_dictionary.h"
 
 #include <cerrno>
+#include <cstdio>
 #include <sys/stat.h>
 
 #include "esp_log.h"
@@ -17,6 +18,8 @@
 #include "sd_serial_log.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdmmc_host.h"
+#include "diskio_sdmmc.h"
+#include "ff.h"
 
 namespace {
 
@@ -25,6 +28,8 @@ constexpr uint32_t SD_LOGGER_PAUSE_TIMEOUT_MS = 3000;
 
 sdmmc_card_t *s_card = nullptr;
 SemaphoreHandle_t s_sd_mutex = nullptr;
+const void *s_session_owner = nullptr;
+const char s_dictionary_owner = 0;
 
 bool ensure_exchange_directory(int *system_errno)
 {
@@ -61,14 +66,18 @@ void log_transfer_result(const char *operation, const dictionary_transfer_result
 
 bool begin_dictionary_sd_operation()
 {
+    if (!sd_dictionary_acquire_session(&s_dictionary_owner)) return false;
     // The logger owns its FILE*. Ask it to fsync/close before this LVGL task
     // touches the same FAT volume. Incoming RX remains queued in PSRAM.
     if (!sd_serial_log_pause_for_sd_operation(SD_LOGGER_PAUSE_TIMEOUT_MS)) {
         ESP_LOGW(TAG, "Serial logger did not pause before dictionary SD operation");
+        sd_dictionary_release_session(&s_dictionary_owner);
+        sd_serial_log_resume_after_sd_operation();
         return false;
     }
     if (!sd_dictionary_lock(SD_LOGGER_PAUSE_TIMEOUT_MS)) {
         ESP_LOGW(TAG, "Timed out acquiring shared SD session for dictionary operation");
+        sd_dictionary_release_session(&s_dictionary_owner);
         sd_serial_log_resume_after_sd_operation();
         return false;
     }
@@ -77,6 +86,7 @@ bool begin_dictionary_sd_operation()
 
 void end_dictionary_sd_operation()
 {
+    sd_dictionary_release_session(&s_dictionary_owner);
     sd_dictionary_unmount_locked();
     sd_dictionary_unlock();
     sd_serial_log_resume_after_sd_operation();
@@ -110,6 +120,48 @@ bool sd_dictionary_lock(uint32_t timeout_ms)
 void sd_dictionary_unlock()
 {
     if (s_sd_mutex != nullptr) xSemaphoreGiveRecursive(s_sd_mutex);
+}
+
+bool sd_dictionary_acquire_session(const void *owner, uint32_t timeout_ms)
+{
+    if (!owner || !sd_dictionary_lock(timeout_ms)) return false;
+    const bool available = s_session_owner == nullptr;
+    if (available) s_session_owner = owner;
+    sd_dictionary_unlock();
+    return available;
+}
+
+void sd_dictionary_release_session(const void *owner)
+{
+    if (!owner || !sd_dictionary_lock(0)) return;
+    if (s_session_owner == owner) s_session_owner = nullptr;
+    sd_dictionary_unlock();
+}
+
+bool sd_dictionary_session_owned_by(const void *owner)
+{
+    if (!owner || !sd_dictionary_lock(1000)) return false;
+    const bool owned = s_session_owner == owner;
+    sd_dictionary_unlock();
+    return owned;
+}
+
+esp_err_t sd_dictionary_get_allocation_unit(uint64_t *cluster_bytes)
+{
+    if (!s_card || !cluster_bytes) return ESP_ERR_INVALID_STATE;
+    const BYTE drive = ff_diskio_get_pdrv_card(s_card);
+    if (drive == 0xff) return ESP_ERR_INVALID_STATE;
+    char path[8];
+    snprintf(path, sizeof(path), "%u:", static_cast<unsigned>(drive));
+    DWORD free_clusters = 0;
+    FATFS *fs = nullptr;
+    if (f_getfree(path, &free_clusters, &fs) != FR_OK || !fs) return ESP_FAIL;
+    uint64_t sector_bytes = FF_MIN_SS;
+#if FF_MAX_SS != FF_MIN_SS
+    sector_bytes = fs->ssize;
+#endif
+    *cluster_bytes = static_cast<uint64_t>(fs->csize) * sector_bytes;
+    return *cluster_bytes ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t sd_dictionary_mount_locked()
@@ -159,6 +211,9 @@ esp_err_t sd_dictionary_mount()
 
 void sd_dictionary_unmount_locked()
 {
+    // Every consumer, including logger idle/retry/stop cleanup, passes here.
+    // A long logical lease may never be torn down by another task.
+    if (s_session_owner != nullptr) return;
     if (s_card == nullptr) return;
     const esp_err_t err = esp_vfs_fat_sdcard_unmount(SD_DICTIONARY_MOUNT_POINT, s_card);
     if (err != ESP_OK) {
@@ -191,7 +246,7 @@ esp_err_t sd_dictionary_get_space_info(uint64_t *total_bytes, uint64_t *free_byt
 dictionary_transfer_result_t sd_dictionary_export_user(const char *user_dictionary_path)
 {
     if (!begin_dictionary_sd_operation()) {
-        return sd_failure(dictionary_transfer_stage_t::SD_MOUNT, ETIMEDOUT);
+        return sd_failure(dictionary_transfer_stage_t::SD_MOUNT, EBUSY);
     }
 
     dictionary_transfer_result_t result = {};
@@ -218,7 +273,7 @@ dictionary_transfer_result_t sd_dictionary_import_user(const char *user_dictiona
                                                        dictionary_transfer_mode_t mode)
 {
     if (!begin_dictionary_sd_operation()) {
-        return sd_failure(dictionary_transfer_stage_t::SD_MOUNT, ETIMEDOUT);
+        return sd_failure(dictionary_transfer_stage_t::SD_MOUNT, EBUSY);
     }
 
     dictionary_transfer_result_t result = {};

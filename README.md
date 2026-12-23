@@ -14,6 +14,7 @@ M5Stack TAB5 (ESP32-P4) 向けの VT100 互換スタンドアロンシリアル�
 - **GUI 設定画面** — `Ctrl+Alt+S` で設定画面を開き、接続・表示設定と**Japanese Input (SKK)**設定を分けて表示。Connection & Displayの7項目は固定パネル内に収め、二択項目はタッチで直接切替、多値項目は固定候補パネルから一度のタッチで選択し、Save & CloseでNVSへ保存。`Esc`は候補パネル、次の`Esc`は未保存の設定画面を取り消す
 - **ローカル Echo Back** — 接続先に設定コマンドを送らず、Tab5自身が送信済みキー入力を表示するON/OFF設定
 - **BEL通知** — 接続先からのBELL文字（`0x07`）に対して、画面フラッシュ、内蔵スピーカー、両方、または無効を設定可能
+- **SDファイル転送** — `Ctrl+Alt+T`の専用画面でPlain送信、XMODEM/YMODEM/ZMODEM送受信。ZMODEM自動受信、8.3短縮命名、非上書き保存に対応
 - **SD受信ログ** — 選択中の接続から受信した生バイト列をmicroSDの単一ファイルへ非同期追記。カード障害時も端末表示・通信を優先して継続
 - **ローカルかな漢字変換** — TAB5上でローマ字をかなへ変換し、ユーザー・補助・システムSKK辞書から候補を選択。確定したUTF-8だけをシリアル接続へ送信
 - **差分描画** — 変更行のみ再描画する行単位ダーティフラグで高速表示
@@ -50,11 +51,13 @@ M5Stack TAB5 (ESP32-P4) 向けの VT100 互換スタンドアロンシリアル�
 | Ctrl+Alt+C | Tab5の画面・揮発性バックスクロール・ライブSixel画像をローカルでクリア。接続先へは送信しない |
 | Ctrl+L | 画面強制再描画 |
 | Ctrl+Alt+S | 設定画面を開く / 閉じる |
+| Ctrl+Alt+T | SDファイル転送画面を開く。転送中の通常キーは接続先へ送らない |
+| Esc（転送画面） | 子パネル取消、転送前は閉じる、転送中はキャンセル要求。終了処理完了までは画面を保持 |
 | Esc（設定画面） | 候補パネルを取り消す。候補パネルがなければ、未保存の設定変更を破棄して設定画面を閉じる |
 | Ctrl+Alt+J | TAB5ローカルの入力モードを Direct / Japanese (SKK) の間で一時的に切り替える |
 | Esc（バックスクロール中） | 履歴表示をやめ、最新のライブ端末画面へ戻る。接続先へは送信しない |
 
-`Ctrl+C`はローカル操作ではありません。従来どおり選択中の接続先へ`0x03`を送るため、シェル・CLIアプリケーションのSIGINT／キャンセル操作として使用できます。
+通常端末での`Ctrl+C`はローカル操作ではありません。従来どおり選択中の接続先へ`0x03`を送るため、シェル・CLIアプリケーションのSIGINT／キャンセル操作として使用できます。
 
 ### タッチ・バックスクロール
 
@@ -74,7 +77,7 @@ M5Stack TAB5 (ESP32-P4) 向けの VT100 互換スタンドアロンシリアル�
 
 > **制限:** 履歴は揮発性です。再起動、電源断、Tab5のCtrl+Alt+C画面クリア、リモートのRIS（`ESC c`）、またはフォントサイズ切替で消去されます。リモートの`CSI 2 J`（通常の`clear`）は履歴を保持します。`CSI 3 J`は履歴だけを消去します。Sixel画像そのものは履歴へ保持しません。通常のLF改行による全画面上スクロール時は画像も上へ追従しますが、履歴表示中には再表示しません。現在の端末はalternate screen buffer（`CSI ? 1049 h/l`）を実装していないため、`vim`、`less`、`top`、`tmux`などの全画面アプリケーションは通常の端末ほど正確には扱えません。
 
-設定画面、設定の固定候補パネル、Dictionary Editorでは端末バックスクロールを無効化します。日本語IMEの未確定入力がある状態で過去ログへドラッグすると、未確定入力は取り消されます。履歴表示中に通常キーを押す場合も、先にライブ画面へ戻ってから既存の送信処理を行います。
+設定画面、設定の固定候補パネル、Dictionary Editor、ファイル転送画面では端末バックスクロールを無効化します。日本語IMEの未確定入力がある状態で過去ログへドラッグすると、未確定入力は取り消されます。履歴表示中に通常キーを押す場合も、先にライブ画面へ戻ってから既存の送信処理を行います。
 
 ### Sixel Basic グラフィック
 
@@ -180,6 +183,24 @@ Dictionary EditorのExport／Importや、ユーザー辞書をFlashへ手動保�
 | Visual + Sound | 画面フラッシュと音を同時に行う |
 
 音声出力のI2S1/ES8388初期化とスピーカー電源は、**Sound**または**Visual + Sound**で最初のBELを受信した時点まで行いません。音は2 kHz、約200 msで、I2Sの左右チャネルへ同じ短音を出力します。Bellごとに、ES8388をミュートしたまま外部スピーカーアンプを100 ms以上安定化してから出力を開始し、再生完了後はES8388を再度ミュートしてアンプを無効化します。このため、Bellを鳴らしていない待機中にアンプ経路から電源由来の雑音が出続けることを避けます。連続したBELは画面・音声ともにまとめて扱い、音声は最短250 ms間隔に制限するため、受信処理や画面操作を停止させません。オーディオ初期化に失敗した場合も、端末およびVisual通知は継続して利用できます。
+
+### SDファイル転送
+
+**Ctrl+Alt+T**で専用画面を開きます。SDカードの **/TAB5-XFR** に送信ファイルを置いてください。Tab5のVFSパスは /sd/TAB5-XFR です。SendはPlain・XMODEM・YMODEM・ZMODEM、ReceiveはXMODEM・YMODEM・ZMODEMから選びます。送信ファイルは5件ずつの固定ページで選択し、Startで開始します。上下キー・Enterとタッチに対応し、Fキーは不要です。相手側の送受信プログラムは利用者が準備します。Tab5はsttyやrzというシェルコマンドを自動送信しません。
+
+転送中は選択中のUSB・Port A・MBUS接続を専有します。通常キー、IME確定、VT100応答、端末サイズ通知を混入させません。端末画面・履歴・Sixelを保持し、未確定IMEだけを送信せず取り消します。設定や辞書画面への切替はできません。SDログの投入を止め、受理済みログを全排出・同期・closeしてから転送し、通常ONなら **Log:XFR** と表示します。ログのNVS設定は変えず、転送データやACKはログへ書きません。ログに既存エラーや+DROPがあれば保持します。転送がSDを使っている間は辞書SD操作をBusyにし、Deferred学習保存も延期します。
+
+Plainは**送信専用**です。改行変換や末尾Ctrl+D/Ctrl+Zは付けません。速度制限の0は無制限で、必要ならB/sを指定できます。「送信完了」は相手側保存の保証ではありません。TXエラー時の無条件再送もしません。XMODEMは128/1K、CRC16とchecksum互換に対応します。元長が指定されていない受信にはパディングが残り得ます。末尾0x00/0x1Aを推測で除去せず、正確なサイズを指定した場合だけ最終ブロックの超過分を除きます。YMODEMはファイル長を必須とする単一ファイル方式で、YMODEM-gは対応しません。
+
+ZMODEMはCRC16/32、1024byte以下のサブパケットと区切りごとのACK待ちを使います。同じセッション内のZRPOS再送に対応しますが、切断・再起動後の途中ファイルresumeは行いません。追加ファイルは受け取らず、遠隔コマンド、append、overwrite、TCP/8K拡張も許可しません。転送画面の **Auto Receive (ZMODEM)** をONにした場合だけ、通常端末上でCRCの正しいHEX ZRQINITを検出して受信を開始します。初期値はOFFです。設定・辞書等のローカル画面やDCS/Sixel処理中は自動起動しません。CRCは相手の認証ではないため、信頼しない接続先ではOFFを使ってください。
+
+ZMODEM受信名は、名前の**先頭8文字**・拡張子の**先頭3文字**を残して8.3形式へ短縮します。大文字へ統一し、日本語・空白等は文字ごとにアンダースコアへ置換します。パス、制御文字、不正UTF-8は拒否します。ABCDEFGHIJK.JPEGならABCDEFGH.JPE、重複すればABCDEF01.JPE、ABCDEF02.JPEです。大文字・小文字だけの違いも重複とし、先頭最大6文字+01～99で空きを探します。すべて使用中なら中止し、既存ファイルを上書きしません。XMODEM/YMODEM受信はDOWN0001.BIN～DOWN9999.BINの空き番号です。
+
+受信途中は **/TAB5-XFR/RX-TEMP/RX000001.TMP** 等に保存し、成功して同期・closeできた場合だけ正式フォルダへ改名します。失敗した一時ファイルは回収用に残し、画面に予定正式名と一時パスを表示します。正当なPRT/TMP拡張子の完成ファイルも送信一覧に出ます。受信上限は2GiB−1byte、空き容量は2MiBの安全余裕を残します。満杯・書込み禁止・抜去・短write・sync/close/rename失敗は成功として扱いません。電源断時のFAT原子性までは保証しません。
+
+Esc/Cancelは中止要求です。ワーカの後処理が完了するまで画面を破棄しません。相手の終了が確認できない失敗・中止後は残流を端末へ流さず隔離します。**相手の送信を停止したことを確認してから**「Peer stopped: return」を操作してください。単に無通信になっただけでは自動復帰しません。
+
+Linux側の操作例は[`docs/sd_file_transfer_usage.md`](docs/sd_file_transfer_usage.md)、承認した詳細設計は[`docs/sd_file_transfer_design.md`](docs/sd_file_transfer_design.md)を参照してください。ファイル名のコマンド引数には絶対パスを使い、rb/rzは受信先へ絶対パスでcdしてから起動します。ホスト試験・ビルド結果と実機での確認範囲は[`docs/sd_file_transfer_validation.md`](docs/sd_file_transfer_validation.md)に記録します。
 
 ### ローカルかな漢字変換（Japanese / SKK）
 
@@ -353,7 +374,7 @@ Dictionary Editorの**Add / Promote**、**Delete Exact**、**Save Learning**、�
 
 ### 前提条件
 
-- **ESP-IDF v5.5.4**（アプリケーションのビルド・実機検証済み）。本プロジェクトは`driver/sdmmc_host.h`と`esp_driver_sdmmc`を使用するため、v5.5.4未満はサポート対象外です。v5.5.6では後述のUSB構成選択パッチの適用・逆適用は確認済みですが、アプリケーション全体のビルド・実機動作は未検証です。
+- **ESP-IDF v5.5.4**。既存端末機能はこの版で実機確認済みですが、本ブランチで追加したSDファイル転送の実機確認はまだです。ビルド・ホスト試験結果は[`docs/sd_file_transfer_validation.md`](docs/sd_file_transfer_validation.md)を参照してください。本プロジェクトは`driver/sdmmc_host.h`と`esp_driver_sdmmc`を使用するため、v5.5.4未満はサポート対象外です。v5.5.6では後述のUSB構成選択パッチの適用・逆適用は確認済みですが、アプリケーション全体のビルド・実機動作は未検証です。
 - ESP32-P4 ターゲットのサポート
 
 ### ビルド手順
@@ -374,16 +395,23 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 **注意:** CJKフォントデータを格納するため、カスタムパーティションテーブル（factory 3MB）を使用しています。`assets/`のUTF-8 SKKシステム辞書はビルド時にSPIFFS `skk` パーティションへ自動的に組み込まれます。学習済み候補は別の`userdict`パーティションへ保存され、通常のシステム辞書更新では保持されます。初回フラッシュ、パーティション構成の更新、または`main/CMakeLists.txt`の依存関係更新後は、`idf.py fullclean`後にビルド・フラッシュしてください。`idf.py erase-flash`は学習済みユーザー辞書も消去します。
 
+既存の`sdkconfig`を引き継ぐ場合、`sdkconfig.defaults`の新しい既定値は自動反映されません。`idf.py menuconfig`のComponent config → ESP System Settings → Main task stack sizeを**8192 bytes以上**にしてください。転送ワーカは別途12288 bytesを確保します。実機でのstack high-waterは未確認です。
+
 ### 依存コンポーネント
 
 | コンポーネント | バージョン |
 |:---|:---|
-| `espressif/esp_lvgl_port` | ^2.7.0 |
+| `espressif/esp_lvgl_port` | 2.7.2（固定） |
+| `lvgl/lvgl` | 9.3.0（固定） |
 | `espressif/usb_host_cdc_acm` | ^2.3 |
 | `espressif/usb_host_vcp` | * |
 | `espressif/usb_host_ch34x_vcp` | ^2.2 |
 | `espressif/usb_host_cp210x_vcp` | ^2.2 |
 | `espressif/usb_host_ftdi_vcp` | ^2.1 |
+
+以前の`^2.7.0`指定ではesp_lvgl_port 2.9.0が選ばれ、ESP-IDF v5.5.4に存在しないDPI callback APIを参照してビルドが失敗しました。このブランチではesp_lvgl_portとLVGLを上記の版に固定し、取得した他の依存も`dependencies.lock`へ記録しています。ロックファイルは削除せず、ビルド生成物の`managed_components/`はGitへ含めません。
+
+LVGL 9.6で生成した`sdkconfig`を9.3へそのまま引き継ぐと、古い`LV_MEM_SIZE_KILOBYTES=0`や空のassertヘッダ設定が残り、ビルドできない場合があります。その場合は独自のビルド設定を控え、`sdkconfig`を別の場所へバックアップしてから作業ツリーの同ファイルを取り除き、`idf.py fullclean`→`idf.py reconfigure`→`idf.py build`で本リポジトリの既定値から生成し直してください。この操作はビルド設定だけの変更で、実機のNVS設定や学習辞書は消去しません。
 
 ## USB構成 #2 選択のためのESP-IDFパッチ
 
@@ -498,9 +526,11 @@ stty rows 43 cols 160
 main_task (メインループ)
   ├── screen_log_queue  ← 内部メッセージ表示
   ├── shared_rx_ringbuf ← USB / Port A / MBUS RXデータ（256 KB PSRAMリング、16 KBフォールバック）
-  │     ├── sd_serial_log_enqueue_rx() → SDログ用PSRAMキュー（RX Log (SD)=ON時）
-  │     └── vt100_process_byte() → term_buffer → term_refresh_display()
-  │          └── BEL（0x07）保留イベント → Visual Bell / bell_audio_task
+  │     ├── 転送所有中 → file_transfer_feed_rx() → 64KiB転送キュー（VT100/ログから隔離）
+  │     └── 通常時 → 任意のHEX ZRQINIT検出 → terminal_rx_emit()
+  │          ├── sd_serial_log_enqueue_rx() → SDログ用PSRAMキュー（RX Log (SD)=ON時）
+  │          └── vt100_process_byte() → term_buffer → term_refresh_display()
+  │               └── BEL（0x07）保留イベント → Visual Bell / bell_audio_task
   └── key_queue         ← キーボード入力
         ├── Directモード → 選択中のUSB / Port A / MBUS UARTへTX
         └── Japanese (SKK)モード → ime_skk（未確定表示・候補選択）
@@ -517,6 +547,10 @@ porta_uart_rx_task / mbus_uart_rx_task
 
 keyboard_event_cb() → key_queueへの書き込み
 
+file_xfr_task（転送中のみ通信所有権を保持）
+  └── mainの単一RX振分け → 64KiB転送キュー → プロトコル → 短いSD I/Oロック
+  └── 通常UI中はワーカが5件の送信ファイル一覧を読み、DIRを閉じてから返す
+
 sd_serial_log_task（RX Log (SD)=ON時）
   └── SDログ用PSRAMキュー → sd_dictionary共有SDセッション → /TAB5-LOG/TERMLOG.TXTへ追記
 
@@ -529,12 +563,17 @@ bell_audio_task（Sound時のみ初回にES8388/I2S初期化）
 - **スクロールバック容量** — PSRAM上の最大512物理行のみで、電源断・RIS・Ctrl+Alt+C画面クリア・フォントサイズ切替では消去される。SD保存・検索・コピー・慣性スクロールは未実装
 - **alternate screen buffer** — `CSI ? 1049 h/l`は未実装のため、`vim`、`less`、`top`、`tmux`など全画面アプリケーションの画面復元・履歴分離は一般的なxtermほど正確ではない
 - **MBUS共有制約** — MBUS UART2を使う間は、MBUSピン15/16（GPIO7/GPIO6）を使用する拡張モジュールを併用不可
+- **SDファイル転送** — 単一ファイル、2GiB−1byteまで。Plain受信、YMODEM-g、切断後resume、複数ファイルの全バッチ受信は未対応。ホスト試験とは別にTab5でのUSB/UART/SD/タッチ確認が必要
 - **起動時のまれなハング** — USB ホスト初期化中に稀に停止することがある（調査中）
 
 ## ライセンス
 
 ### プログラムコード
-プログラムコードは[MIT License](LICENSE)です。ライセンス全文はリポジトリ直下の[`LICENSE`](LICENSE)に収録しています。
+本体プログラムコードは[MIT License](LICENSE)です。以下の第三者コードとフォント・辞書データには、それぞれの条件が適用されます。ライセンス全文はリポジトリ直下の[`LICENSE`](LICENSE)に収録しています。
+
+### ファイル転送の第三者コード
+
+XMODEM/YMODEMの状態機械はMenie/Thuffirを参考にcallback・安全保存用へ再構成し、BSD-3-Clauseの著作権と条件を保持しています（`licenses/XYMODEM-BSD-3-Clause.txt`）。ZMODEMのclassic低レベル核にはSynchronet由来のBSD-2-Clauseコードを使用し、独立CRC処理と安全保存ポリシーを組み合わせています。採用範囲・修正内容・著作権とライセンスは`main/vendor_zmodem/`および`licenses/`の同梱文書を参照してください。第三者コードを本体MITへ変更しません。Linuxのlrzszは独立した相互運用試験相手であり、ファームウェアにはリンクしません。
 
 ### 組み込みフォント
 本ソフトウェアは [IPAフォント](https://moji.or.jp/ipafont/) (IPAゴシック) をビットマップデータとして組み込んで使用しています。`main/fonts/lv_font_cjk_16.c` および `main/fonts/lv_font_cjk_28.c` は、IPA Font License v1.0 における派生プログラムです。ライセンスの全文は `IPA_Font_License_Agreement_v1.0.txt` に収録しています。
